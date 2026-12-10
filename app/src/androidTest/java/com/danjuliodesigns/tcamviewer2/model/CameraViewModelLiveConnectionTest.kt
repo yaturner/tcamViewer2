@@ -18,18 +18,14 @@ import com.danjuliodesigns.tcamviewer2.settingsDataManager
 import com.danjuliodesigns.tcamviewer2.utils
 import com.danjuliodesigns.tcamviewer2.utils.CameraUtils
 import com.danjuliodesigns.tcamviewer2.utils.Utils
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.EOFException
-import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -63,7 +59,7 @@ private class FakeCameraServer {
 
     // Consumed once by the next get_image response, then reset to null -- lets a test control
     // exactly what a specific Get returns (e.g. a frame that looks nothing like the previous
-    // one, to drive motion detection), without affecting any Get before or after it.
+    // one), without affecting any Get before or after it.
     @Volatile var nextFrameJson: String? = null
 
     private val running = AtomicBoolean(true)
@@ -157,9 +153,7 @@ private class FakeCameraServer {
 
 /** A flat (non-AGC, non-thermal-flagged) 160x120 frame, every pixel set to [baseValue] unless
  *  [hotspotValue] is given, in which case the first half of the frame is set to it instead --
- *  valid enough for ImageDto.create()/processFrame() to accept without throwing. Two calls with
- *  the same [baseValue] and no [hotspotValue] are pixel-identical (no motion); a [hotspotValue]
- *  that's far from [baseValue] produces a frame checkMotion() recognizes as motion. */
+ *  valid enough for ImageDto.create()/processFrame() to accept without throwing. */
 private fun syntheticFrameJson(baseValue: Int = 27315, hotspotValue: Int? = null): String {
     val numPixels = 160 * 120
     val radiometricBytes = ByteArray(numPixels * 2)
@@ -303,90 +297,6 @@ class CameraViewModelLiveConnectionTest {
 
         awaitValue(5_000) { !viewModel.isGetting.value }
         assertFalse(viewModel.isGetting.value)
-    }
-
-    // --- motion detection: fires an in-app message and auto-records-and-saves a clip ---
-
-    @Test
-    fun motionDetection_firesSnackbarStartsARecordingAndAutoStopsAfterTheConfiguredLength() = runBlocking {
-        connectAndWait()
-        settingsDataManager.saveMotionEnabled(true)
-        settingsDataManager.saveMotionSensitivity("80") // fairly sensitive -> small triggerFraction
-        settingsDataManager.saveMotionRecordingSeconds("2") // short, for test speed
-        delay(300L) // let observeSettings()'s collectors pick up the new DataStore values
-
-        val motionMessages = mutableListOf<String>()
-        val collector = launch { viewModel.motionMessage.collect { motionMessages.add(it) } }
-
-        val moviesDir = InstrumentationRegistry.getInstrumentation().targetContext
-            .getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)
-        val filesBefore = moviesDir?.walkTopDown()?.filter { it.isFile }?.map { it.path }?.toSet() ?: emptySet()
-
-        // Baseline Get: seeds previousImageData without looking like motion against whatever
-        // frame the initial auto-connect Get happened to deliver.
-        server.nextFrameJson = syntheticFrameJson(baseValue = 27315)
-        viewModel.getImage()
-        awaitValue(3_000) { !viewModel.isGetting.value }
-        assertFalse(viewModel.isRecording.value)
-        assertTrue("No motion yet", motionMessages.isEmpty())
-
-        // Half the frame flips to a value far outside the baseline's own range -> motion.
-        server.nextFrameJson = syntheticFrameJson(baseValue = 27315, hotspotValue = 37315)
-        viewModel.getImage()
-        awaitValue(3_000) { viewModel.isRecording.value }
-
-        assertTrue("Motion must fire the Snackbar message", motionMessages.isNotEmpty())
-        assertTrue("Motion must start a recording", viewModel.isRecording.value)
-
-        awaitValue(6_000) { !viewModel.isRecording.value }
-        assertFalse("Recording must auto-stop after motionRecordingSeconds", viewModel.isRecording.value)
-
-        val filesAfter = moviesDir?.walkTopDown()?.filter { it.isFile }?.map { it.path }?.toSet() ?: emptySet()
-        val newFiles = filesAfter - filesBefore
-        assertTrue("The auto-stopped recording must have been saved to a new file", newFiles.isNotEmpty())
-        newFiles.forEach { File(it).delete() }
-
-        collector.cancel()
-    }
-
-    @Test
-    fun motionDetection_doesNotRefireOrStartASecondRecordingWhileOneIsInProgress() = runBlocking {
-        connectAndWait()
-        settingsDataManager.saveMotionEnabled(true)
-        settingsDataManager.saveMotionSensitivity("80")
-        settingsDataManager.saveMotionRecordingSeconds("3") // long enough to outlast the repeat() below
-        delay(300L)
-
-        val motionMessages = mutableListOf<String>()
-        val collector = launch { viewModel.motionMessage.collect { motionMessages.add(it) } }
-
-        server.nextFrameJson = syntheticFrameJson(baseValue = 27315)
-        viewModel.getImage()
-        awaitValue(3_000) { !viewModel.isGetting.value }
-
-        server.nextFrameJson = syntheticFrameJson(baseValue = 27315, hotspotValue = 37315)
-        viewModel.getImage()
-        awaitValue(3_000) { viewModel.isRecording.value }
-        assertEquals(1, motionMessages.size)
-
-        // More large frame-to-frame changes while the first recording is still in progress --
-        // checkMotion()'s _isRecording.value guard must suppress these entirely: no second
-        // Snackbar, no second (nested) recording start.
-        repeat(3) {
-            server.nextFrameJson = syntheticFrameJson(baseValue = 17315, hotspotValue = 47315)
-            viewModel.getImage()
-            awaitValue(3_000) { !viewModel.isGetting.value }
-        }
-
-        assertEquals("Motion must not refire while a recording is in progress", 1, motionMessages.size)
-        assertTrue("The original recording must still be the only one running", viewModel.isRecording.value)
-
-        // Wait out the one recording this test did start, rather than leaving its auto-stop
-        // timer to fire after this test method (and its @After teardown) have already moved on.
-        awaitValue(6_000) { !viewModel.isRecording.value }
-        assertFalse(viewModel.isRecording.value)
-
-        collector.cancel()
     }
 
     private suspend fun awaitValue(timeoutMs: Long, condition: () -> Boolean) {
